@@ -130,9 +130,31 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
-    const { Box, Button } = $.ui.resolve(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
     const t = await read($, tele).catch(() => null)
     const hasProjects = await read($, projReady).catch(() => false)
+    const l = await read($, live).catch(() => null)
+
+    // The account's 5-hour and 7-day windows as a ring and a percent.
+    const ring = (p: number) => (p < 12.5 ? '○' : p < 37.5 ? '◔' : p < 62.5 ? '◑' : p < 87.5 ? '◕' : '●')
+    const tone = (p: number) => (p < 50 ? 'green' : p < 80 ? 'yellow' : 'red')
+    const windows = (['five_hour', 'seven_day'] as const)
+      .map(kind => ({ kind, limit: l?.limits.find(x => x.kind === kind) }))
+      .filter(w => w.limit !== undefined)
+    const usage = windows.length ? (
+      windows.map((w, i) => {
+        const p = Math.round(w.limit!.percentUsed)
+        return (
+          <Text key={`w-${w.kind}`}>
+            {i > 0 ? '  ' : ''}
+            <Text dimColor>{w.kind === 'five_hour' ? '5h ' : '7d '}</Text>
+            <Text color={tone(p)}>{`${ring(p)} ${p}%`}</Text>
+          </Text>
+        )
+      })
+    ) : (
+      <Text>📊</Text>
+    )
 
     // One row for all the mods; the Tele and 📂 buttons bump a counter that
     // the tele-bridge / mo-lai-du-an mod watches to open its pane.
@@ -140,12 +162,14 @@ export const register: Register = on => {
       <Box flexDirection="row" gap={1}>
         <Button
           key="open-token-pane"
-          label="📊 Thống kê token"
+          label="Thống kê token"
           onPress={() => {
             void $.ui.open({ id: PANE, title: TITLE })
             refreshAll($)
           }}
-        />
+        >
+          {usage}
+        </Button>
         {t ? (
           <Button
             key="open-tele"
@@ -221,6 +245,34 @@ export const register: Register = on => {
         </Box>
       ) : null
 
+    // Monthly column chart over the whole history (the last 6 months).
+    const months = (r?.months ?? []).slice(-6)
+    const monthPeak = Math.max(1, ...months.map(m => m.tokens))
+    const COLUMN = 6 // rows of the tallest column
+    const monthChart =
+      months.length > 0 ? (
+        <Box flexDirection="column" marginBottom={1}>
+          <Text bold>Theo tháng</Text>
+          <Box flexDirection="row" alignItems="flex-end" gap={1} marginTop={1}>
+            {months.map(m => {
+              const height = m.tokens > 0 ? Math.max(1, Math.round((m.tokens / monthPeak) * COLUMN)) : 0
+              const [y, mo] = m.month.split('-')
+              const isNow = m.month === `${new Date(now).getFullYear()}-${pad(new Date(now).getMonth() + 1)}`
+              return (
+                <Box key={`m-${m.month}`} flexDirection="column" alignItems="center" flexGrow={1}>
+                  <Text dimColor>{fmtNum(m.tokens)}</Text>
+                  {height > 0 ? (
+                    <Box width={4} height={height} backgroundColor={isNow ? 'cyan' : 'blue'} />
+                  ) : null}
+                  <Text bold={isNow} dimColor={!isNow}>{`T${Number(mo)}`}</Text>
+                  {mo === '01' || m === months[0] ? <Text dimColor>{y}</Text> : null}
+                </Box>
+              )
+            })}
+          </Box>
+        </Box>
+      ) : null
+
     return (
       <Box flexDirection="column">
         {r
@@ -243,6 +295,8 @@ export const register: Register = on => {
           : null}
 
         {chart}
+
+        {monthChart}
 
         {r ? null : (
           <Box marginBottom={1}>

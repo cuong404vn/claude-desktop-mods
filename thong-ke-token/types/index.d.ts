@@ -13,6 +13,8 @@ export type Scan = {
   session: Tally
   // Tokens per day of the month, the 1st first, up to today (absent before 1.1).
   days?: number[]
+  // Tokens per month over the whole history, oldest first (absent before 1.3).
+  months?: { month: string; tokens: number }[]
 }
 
 export type ScanState = { result: Scan | null; isRunning: boolean; error?: string }

@@ -1,5 +1,8 @@
-// Tally Claude Code token usage from the local transcripts since the start of
-// the month. Usage: node scan.mjs [sessionId]   → prints one JSON object.
+// Tally Claude Code token usage from the local transcripts.
+// Usage: node scan.mjs [sessionId]   → prints one JSON object:
+//   { monthStart, scannedAt, month, session, days, months }
+// month: this month so far; days: tokens per day of this month;
+// months: tokens per month over the whole history (oldest first, last 12).
 //
 // Reads ~/.claude/projects/**/*.jsonl. Each API response is counted once (by
 // message id + request id), so resumed sessions that copy history are not
@@ -12,7 +15,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const IDLE_MS = 5 * 60 * 1000 // a gap longer than this counts as idle
-const CACHE_VERSION = 3 // 3: each response carries its day of the month
+const CACHE_VERSION = 4 // 4: the whole history, each response with its local date
+const MONTHS_SHOWN = 12
 const ROOT = path.join(os.homedir(), '.claude', 'projects')
 // The cache sits in the mod's own folder (git-ignored), next to scripts/.
 const MOD_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
@@ -21,6 +25,12 @@ const CACHE_FILE = path.join(MOD_DIR, '.cache.json')
 const currentSession = process.argv[2] ?? ''
 const now = new Date()
 const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime()
+const pad = n => String(n).padStart(2, '0')
+const dateKey = t => {
+  const d = new Date(t)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+const thisMonth = dateKey(now).slice(0, 7)
 
 async function walk(dir, out) {
   let entries
@@ -37,10 +47,9 @@ async function walk(dir, out) {
   return out
 }
 
-// One file → its API responses since monthStart and its main-thread
-// timestamps, grouped by session id.
+// One file → its API responses and its main-thread timestamps by session.
 async function readFile(file) {
-  const responses = [] // [key, sessionId, input, output, cacheRead, cacheWrite, dayOfMonth]
+  const responses = [] // [key, sessionId, input, output, cacheRead, cacheWrite, 'YYYY-MM-DD']
   const times = {} // sessionId -> number[]
   const rl = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
   for await (const line of rl) {
@@ -52,7 +61,7 @@ async function readFile(file) {
       continue
     }
     const t = Date.parse(o.timestamp)
-    if (!(t >= monthStart)) continue
+    if (!Number.isFinite(t)) continue
     const sid = o.sessionId ?? ''
     if (!o.isSidechain && (o.type === 'user' || o.type === 'assistant')) {
       ;(times[sid] ??= []).push(t)
@@ -66,7 +75,7 @@ async function readFile(file) {
       u.output_tokens ?? 0,
       u.cache_read_input_tokens ?? 0,
       u.cache_creation_input_tokens ?? 0,
-      new Date(t).getDate(),
+      dateKey(t),
     ])
   }
   return { responses, times }
@@ -88,7 +97,7 @@ async function main() {
   let cache = {}
   try {
     const c = JSON.parse(await fs.readFile(CACHE_FILE, 'utf8'))
-    if (c.version === CACHE_VERSION && c.monthStart === monthStart) cache = c.files
+    if (c.version === CACHE_VERSION) cache = c.files
   } catch {}
 
   const files = await walk(ROOT, [])
@@ -100,7 +109,6 @@ async function main() {
     } catch {
       continue
     }
-    if (st.mtimeMs < monthStart) continue
     const hit = cache[file]
     if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) {
       nextCache[file] = hit
@@ -114,12 +122,23 @@ async function main() {
   const session = empty()
   const sessionTimes = {}
   const days = new Array(now.getDate()).fill(0) // tokens per day, 1st..today
+  const byMonth = {} // 'YYYY-MM' -> tokens
   for (const { responses, times } of Object.values(nextCache)) {
-    for (const [key, sid, i, o, cr, cw, day] of responses) {
+    for (const [key, sid, i, o, cr, cw, date] of responses) {
       if (seen.has(key)) continue
       seen.add(key)
-      if (day >= 1 && day <= days.length) days[day - 1] += i + o + cr + cw
-      for (const b of sid === currentSession ? [month, session] : [month]) {
+      const total = i + o + cr + cw
+      const ym = date.slice(0, 7)
+      byMonth[ym] = (byMonth[ym] ?? 0) + total
+      const isThisMonth = ym === thisMonth
+      if (isThisMonth) {
+        const day = Number(date.slice(8, 10))
+        if (day >= 1 && day <= days.length) days[day - 1] += total
+      }
+      const buckets = []
+      if (isThisMonth) buckets.push(month)
+      if (sid === currentSession) buckets.push(session)
+      for (const b of buckets) {
         b.input += i
         b.output += o
         b.cacheRead += cr
@@ -130,21 +149,30 @@ async function main() {
   }
   let sessions = 0
   for (const [sid, ts] of Object.entries(sessionTimes)) {
-    const ms = activeMs(ts)
-    month.activeMs += ms
-    if (sid === currentSession) session.activeMs = ms
+    if (sid === currentSession) session.activeMs = activeMs([...ts])
+    const inMonth = ts.filter(t => t >= monthStart)
+    if (inMonth.length === 0) continue
+    month.activeMs += activeMs(inMonth)
     sessions++
   }
+  const months = Object.keys(byMonth)
+    .sort()
+    .slice(-MONTHS_SHOWN)
+    .map(m => ({ month: m, tokens: byMonth[m] }))
 
   try {
-    await fs.writeFile(
-      CACHE_FILE,
-      JSON.stringify({ version: CACHE_VERSION, monthStart, files: nextCache }),
-    )
+    await fs.writeFile(CACHE_FILE, JSON.stringify({ version: CACHE_VERSION, files: nextCache }))
   } catch {}
 
   process.stdout.write(
-    JSON.stringify({ monthStart, scannedAt: Date.now(), month: { ...month, sessions }, session, days }),
+    JSON.stringify({
+      monthStart,
+      scannedAt: Date.now(),
+      month: { ...month, sessions },
+      session,
+      days,
+      months,
+    }),
   )
 }
 
